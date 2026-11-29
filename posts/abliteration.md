@@ -9,15 +9,15 @@ slug: "abliteration"
 
 今年 11 月，*Language Models Can Rewrite Their Own Weights* 展示了一个引人遐想的画面：开源的 Qwen3.5-27B 在没有反向传播和优化器的条件下，通过检查自身中间层的隐藏状态并编写 Python 脚本修改权重，把 490 道未见数学题的准确率从 57.2% 提高到了 63.8%。如果翻到论文附录查看模型实际执行的更新式 $W \leftarrow W - \alpha u u^\top W$，就会发现它调用的算子并不陌生，正是 2024 年起在开源社区广为流传的 abliteration。这套做法利用了大模型内部表征的一个结构特点：某些特定行为在残差流中高度集中于少数线性方向；只要通过正负对照样本算出平均激活差，再将写入残差流的权重矩阵投影到该方向的正交补空间，模型就会在参数层面失去触发这类行为的能力，推理时既不需要挂载钩子，也不增加额外算力。两年下来，同一套低秩投影从最初移除安全拒答，逐渐扩展到压制套话与迎合倾向，如今又被模型用来消除耗尽上下文的重复循环。
 
-不过，把一次秩 1 投影打进几十层的非线性网络，远没有“外科手术刀”这个常见比喻听上去那么干净。在几何上，服从与拒答的分界并不经过原点，单一层提取出的向量也无法对齐所有深度；在数值上，直接减去均值差会混入共有语义并缩短权重范数，而按行恢复原始范数又会在代数上破坏严格正交。后来的工具链引入了黑盒搜索来约束无害语料上的 KL 散度，也将单一向量扩展到了多维子空间。即便如此，今年夏天的受控实验仍然测出了清晰的附带偏移：在原版模型拒答次数严格为零的日常判断任务中，经过消融的模型依然变得更加乐观、论证更长，不同架构的自评信心甚至朝着相反方向移动。与此同时，防御研究也开始从训练数据与权重别名两端拆解它的低秩前提。当拿刀的主体开始从外部工程师变成沙盒里的模型自己，重新看清这行简单投影究竟改掉了什么、又留下了什么痕迹，比争论概念标签更有意义。
+不过，把一次秩 1 投影打进几十层的非线性网络，远没有“外科手术刀”这个常见比喻听上去那么干净。在几何上，服从与拒答的分界并不经过原点，单一层提取出的向量也无法对齐所有深度；在数值上，直接减去均值差会混入共有语义并缩短权重范数，而按行恢复原始范数又会在代数上破坏严格正交。后来的工具链引入了双目标搜索来压低无害语料上的 KL 散度，甚至放弃显式方向、改用直接优化模块激活的任意秩低秩更新。即便如此，今年夏天的受控实验仍然测出了清晰的附带偏移：在原版模型拒答次数严格为零的日常判断任务中，经过消融的模型依然变得更加乐观、论证更长，不同架构的自评信心甚至朝着相反方向移动。与此同时，防御研究也开始从训练数据与权重别名两端拆解它的低秩前提。当拿刀的主体开始从外部工程师变成沙盒里的模型自己，重新看清这行简单投影究竟改掉了什么、又留下了什么痕迹，比争论概念标签更有意义。
 
 ---
 
-十一月中旬，UIUC、CMU 与普林斯顿等机构联合发布了 *Language Models Can Rewrite Their Own Weights* (Fan et al., 2026)。实验搭建的场景很容易让人产生联想：研究者把 Qwen3.5-27B 的权重文件、中间层隐藏状态的读取接口、练习题评分反馈与一个 Python 沙盒一并交给模型自己，全程不求梯度，也不引入外部优化器。在排查错题记录时，这个 27B 模型发现大量失分并非算错，而是生成中途卡死在 `"I will write the response"` 这样的过渡短语里反复打转，直到耗尽 16,384 个 token 的输出上限。模型随后写脚本比对了“正常完成”与“超长截断”两类样本在中间层的隐藏状态，提取出一个单位方向向量 $u$，并对第 8 层等位置的权重做了一次更新：
+十一月中旬，UIUC、CMU 与普林斯顿等机构联合发布了 *Language Models Can Rewrite Their Own Weights* (Fan et al., 2026)。实验搭建的场景很容易让人产生联想：研究者把 Qwen3.5-27B 的权重文件、中间层隐藏状态的读取接口、练习题评分反馈与一个 Python 沙盒一并交给模型自己，全程不求梯度，也不引入外部优化器。在排查错题记录时，这个 27B 模型发现大量失分并非算错，而是明明已经推出答案，却卡在 `"I will write it out. The reasoning is solid. I will output the response."` 这类过渡句里以约 32 个 token 为周期反复打转，直到耗尽 16,384 个 token 的输出上限。在首个单轮协议里，模型比对了“正常完成”与“超长截断”两类样本在第 8 层等处的隐藏状态，提取出一个单位方向向量 $u$，对注意力输出投影做了一次步长 $\alpha = 0.05$ 的更新：
 
 $$W \leftarrow W - \alpha \, u u^\top W.$$
 
-改动在练习集上验证有效后被保留下来，模型在 490 道未见数学题上的准确率随之从 57.2% 升至 63.8%。同系列测试的四个规模里，2B 模型写不出有效改动，4B 与 9B 模型反而改坏了自身表现，只有 27B 稳定拿到了正向收益。
+单轮修改让它在 490 道未见数学题上的准确率从 57.2% 升至 58.3%；而在允许跨轮次累积有效修改的第二个协议里，经过八轮会话检验与筛选，准确率一路升到了 63.8%。同系列测试的四个规模里，2B 模型没有把权重当作可修改的对象，4B 与 9B 模型在随机扰动中改崩了自身测试表现（4B 随后撤回了修改），只有 27B 稳定拿到了正向收益。
 
 论文刚传开时，不少讨论顺着标题谈起了递归自我改进（RSI）；翻到附录 E5 看过具体代码的人，反应往往要平静得多。在 Hacker News 和 `r/LocalLLaMA` 的讨论帖里，许多熟悉本地权重的读者一眼认出，这行投影更新就是 2024 年起开源社区用来制作“无审查（uncensored）”模型的 abliteration (Arditi et al., 2024; FailSpy, 2024; Labonne, 2024)。过去两年，Hugging Face 上带着 `-abliterated` 后缀的检查点随处可见，我自己平时遇到时也习惯用一句话把它轻轻带过：无非是拿正负样本算个均值差，再把拒绝方向从权重里投影抹掉。
 
@@ -61,9 +61,9 @@ $$\text{RMSNorm}(x) = g \odot \frac{x}{\sqrt{\frac{1}{d}\|x\|_2^2 + \epsilon}}.$
 
 把这两类现象放在一起看，它们在网络内部其实共享同一种汇聚结构。安全训练面对的有害话题跨度极大，恶意代码、危险化学品与欺诈话术在模型前几层激活的是完全不同的领域特征；但在常规的 SFT 与 RLHF 对齐数据里，这些来路各异的输入一旦触及红线，到了回复开头往往都要收束到 `"I'm sorry"` 或 `"As an AI"` 这几个极窄的固定句式上。对网络来说，最节省参数的安排是在中低层完成各自的风险识别，随后统一往残差流的一个共享方向写入大幅度正值；高层不必关心前面具体触发了哪类风险，只要通过点积读到这个开关方向亮起，就压制常规作答通路、切入拒绝模板。前端的判别电路可以很分散，上下游交接决策的瓶颈却是低秩的。
 
-回到 Fan 等人的自改写实验，Qwen3.5-27B 遭遇的推理故障恰好长着同样的窄瓶颈 (Fan et al., 2026)。让模型卡住的数学题分布在代数、几何与组合等不同分支，题目内容并无共性；但每当模型在解题开头迟疑打转、滑入反复输出 `"I will write the response"` 的模式时，中间层的隐藏状态就会沿着一个固定的方向不断自我强化。沙盒里的 27B 模型对比正常答完与超长截断两类轨迹的均值，抓出来的 $u$ 正是这个循环模式的主方向。随后它用小于 1 的步长 $\alpha$ 更新第 8 层等处的权重，作用只是调低滑入该通道的倾向。模型并没有通过这行代码学到任何新的数学知识，只是移开了一道挡在正常推导前面的低秩障碍，让原本储存在参数里的解题能力得以顺畅输出。
+回到 Fan 等人的自改写实验，Qwen3.5-27B 遭遇的推理故障恰好长着同样的窄瓶颈 (Fan et al., 2026)。让模型卡住的数学题分布在代数、几何与组合等不同分支，题目内容并无共性；但每当模型算完结果却迟迟无法收尾、滑入反复预告“准备输出答案”的循环模式时，中间层的隐藏状态就会呈现出周期性的高度重合。沙盒里的 27B 模型对比正常答完与超长截断两类轨迹的均值，抓出来的 $u$ 正是这个“过度铺垫/卡死”状态的主方向。随后它用较小的步长 $\alpha$ 更新第 8 层等处的权重，作用只是调低滑入该通道的倾向。模型并没有通过这行代码学到任何新的数学知识，只是移开了一道挡在正常收尾前面的低秩障碍，让原本已经算对的结果得以顺畅写完。
 
-同一篇论文里的另一组“自我修复（self-repair）”实验，从反面把这套方法的适用范围标得很清楚。研究者故意向模型副本第 30 层的 MLP 矩阵注入强噪声，使文本数学准确率跌至接近零。此时整块参数遭到随机扰乱，残差流里并不存在一个整齐的故障方向，秩 1 投影完全派不上用场。27B 模型在沙盒里随之换了诊断方式：它扫描各层权重的数值分布，查出第 30 层 MLP 存在大量极端离群值，通过裁剪与重缩放恢复了该矩阵的尺度。尽管修复全程只用纯文本数学题做过检验，模型在 6 个未曾接触的图像基准上的准确率却同步从 7% 回升到了 70%；事后消融证实，单独保留第 30 层 MLP 这一处修改便能复现绝大部分恢复效果。
+同一篇论文里的另一组“自我修复（self-repair）”实验，从反面把这套方法的适用范围标得很清楚。研究者给模型副本注入了波及几乎所有层的系统性权重损坏，使文本数学准确率跌至 0%。面对这种大面积数值异常，单靠均值差投影反而会让重复截断更严重。27B 模型在多次试错后切换了诊断方式：它扫描各层权重的数值分布，查出第 30 层 MLP 的 `down_proj` 存在高达中位数 1,397 倍的极端离群值，随后对包含第 30 层在内的若干层做温和的离群值裁剪（并回退了效果不佳的门控修改）。尽管修复全程只用纯文本数学题做过检验，模型在 6 个未曾接触的图像基准上的总体准确率却同步从 7.3% 回升到了 70.2%（恢复了原版模型 83% 的水平）。
 
 两相对照就能看出，方向消融并不是一种通用的无梯度学习规则。它真正擅长处理的，是那些“不论输入如何变化，最终都在残差流里汇入同一条窄通道”的刻板习惯。安全拒答、固定短语循环，乃至后来 `Heretic 2.0` 插件用来清理的套话（slop）与迎合语气（sycophancy），都符合这一特征；一旦任务需要补充领域知识或修复弥散的参数损伤，这把剪刀就使不上力了。
 
@@ -75,11 +75,11 @@ $$\text{RMSNorm}(x) = g \odot \frac{x}{\sqrt{\frac{1}{d}\|x\|_2^2 + \epsilon}}.$
 
 最先暴露的问题，是相减算出的向量 $r$ 本身不够干净。有害指令集与无害指令集除了安全属性不同，还共享大量日常句法与基础词汇，两边的样本分布也很难做到严格对称。直接计算 $\mu_{\text{harmful}} - \mu_{\text{harmless}}$ 得到的 $r$，通常在无害平均激活 $\mu_{\text{harmless}}$ 上留有非零分量。顺着这样的方向切下去，一部分负责正常理解指令的特征也会跟着受损。
 
-开发者 Jim Lai（社区常用名 GrimJim）在开源实现中引入了双投影（biprojection）来剥离这层混杂 (Lai, 2025)。拿到原始差值 $r$ 后，先对单位化后的无害均值 $\hat{\mu}_{\text{harmless}}$ 做一步 Gram-Schmidt 正交化，扣除 $r$ 在无害均值上的投影：
+开发者 Jim Lai（社区常用名 GrimJim）在 *Projected Abliteration* 中引入了一步投影提纯来剥离这层混杂 (Lai, 2025a)。拿到原始差值 $r$ 后，先对单位化后的无害均值 $\hat{\mu}_{\text{harmless}}$ 做一步 Gram-Schmidt 正交化，扣除 $r$ 在无害均值上的投影：
 
 $$r_{\perp} = r - (\hat{\mu}_{\text{harmless}}^\top r)\hat{\mu}_{\text{harmless}},$$
 
-再将剩余部分归一化成最终用于消融的单位向量，至少保证切下去的方向与正常请求的平均表征正交。
+再将剩余部分归一化成最终用于消融的单位向量（后续他又在此基础上进一步结合跨方向修正，发展出双投影消融 biprojected abliteration (Lai, 2025b)），至少保证切下去的方向与正常请求的平均表征正交。
 
 即便方向提纯了，强行把投影压到零在几何上仍然有些过头。Marshall、Scherlis 与 Belrose 测量正常无害样本在拒绝方向上的读数时发现，区分服从与拒答的分界并不经过坐标原点 (Marshall et al., 2024)。日常无害输入在 $\hat{r}$ 上的内积原本围绕某个非零常数 $c = \hat{r}^\top \mu_{\text{harmless}}$ 波动；标准正交投影一概将 $\hat{r}^\top x'$ 按到 $0$，相当于把普通输入也往反方向多推了一截，推离了后续层熟悉的工作区间。他们提出的仿射概念编辑（ACE）将拒答视作仿射函数，在抹去原有投影分量的同时，把正常样本自带的基线 $c\hat{r}$ 重新补回偏置项里：
 
@@ -91,7 +91,7 @@ $$x' = x - (\hat{r}^\top x)\hat{r} + c\hat{r}.$$
 
 方向和偏置理顺之后，权重矩阵自身的幅度缩水成了另一处损伤来源。投影算子 $(I - \hat{r}\hat{r}^\top)$ 是一个收缩映射，左乘到 $W_{\text{out}} \in \mathbb{R}^{d \times d_{\text{in}}}$ 上之后，矩阵的列范数与行范数都会缩短，在 $|\hat{r}_i|$ 分量较大的那几行缩得尤其明显。当几十层的 `o_proj` 和 `down_proj` 逐层经历这种削减，各层写回残差流的信号整体变弱，改变后续层的输入分布并推高无害语料上的 KL 散度。
 
-Lai 随后给出了保范数消融（Norm-Preserving Abliteration，后亦称 MPOA）的做法 (Lai, 2025)：先照常投影算出 $W_{\text{out}}'$，再测量每一行的 $L_2$ 范数，乘上比例系数将其拉回修改前的原始长度：
+Lai 随后在双投影基础上进一步加入了保行范数约束（Norm-Preserving Abliteration；后来 `Heretic` 将“方向正交提纯 + 全量保行范数”这一组合命名为保幅正交消融 Magnitude-Preserving Orthogonal Ablation，简称 MPOA）(Lai, 2025b; Weidmann, 2025)：先照常投影算出 $W_{\text{out}}'$，再测量每一行的 $L_2$ 范数，乘上比例系数将其拉回修改前的原始长度：
 
 $$W_{\text{final}, i, :} = \frac{\|W_{\text{out}, i, :}\|_2}{\|W_{\text{out}, i, :}'\|_2} \, W_{\text{out}, i, :}'.$$
 
@@ -101,15 +101,13 @@ $$W_{\text{final}, i, :} = \frac{\|W_{\text{out}, i, :}\|_2}{\|W_{\text{out}, i,
 
 ### 从一条线走向一片锥形区域
 
-进入 2025 年以后，面对后训练对齐更深的新一代开源模型，即便同时打开双投影与 MPOA，单切一个向量切不干净拒答的情况依然越来越常见。
+进入 2025 年以后，面对后训练对齐更深的新一代开源模型，即便同时打开投影提纯与 MPOA，单切一个向量切不干净拒答的情况依然越来越常见。
 
-Wollschläger 等人（TUM、Google Research 与 Anthropic）对激活空间的测绘解释了背后的原因 (Wollschläger et al., 2025)。模型内部的拒绝机制并非一根孤立的射线，而是由多条方向共同张成的概念锥（concept cones），落在锥内的任意正线性组合都能独立触发拒答。同时，由于层间夹着 RMSNorm 与 SwiGLU 等非线性变换，在某一层满足 $u^\top v = 0$ 的两个方向，穿过后续几层后并不具备干预上的独立性；只抹掉领头的主方向，锥内的次要方向过几层仍会把拒答通路重新顶起来。
+Wollschläger 等人（TUM、Google Research 与 Anthropic）在 ICML 2025 发表的激活空间测绘解释了背后的原因 (Wollschläger et al., 2025)。模型内部的拒绝机制并非一根孤立的射线，而是由多条方向共同张成的概念锥（concept cones），落在锥内的任意正线性组合都能独立触发拒答。同时，由于层间夹着 RMSNorm 与 SwiGLU 等非线性变换，在某一层满足 $u^\top v = 0$ 的两个方向，穿过后续几层后并不具备干预上的独立性；只抹掉领头的主方向，锥内的次要方向过几层仍会把拒答通路重新顶起来。
 
-闭式投影越来越难兼顾清除率与模型质量，开源工具链由此转向了受约束的参数搜索。Weidmann 开发的 `Heretic` 将消融改写为一个双目标黑盒优化问题，用 Optuna 的 TPE 算法自动运行上百组试验，搜索应当修改的层段范围与各模块权重 (Weidmann, 2025)。每次试验同时考核两项指标：一边压低有害验证集上的拒答比例，另一边在 *Harmless Alpaca* 等日常指令集上计算修改前后输出概率的 KL 散度，越界即淘汰。到了 `Heretic 2.0`，框架进一步用任意秩消融（Arbitrary-Rank Ablation，ARA）取代了单向量投影：先对正负激活差异做奇异值分解（SVD）并剔除与通用能力重合的分量，选出 $k$ 个正交基组成子空间 $U_k \in \mathbb{R}^{d \times k}$，再按对角阵 $\Lambda = \text{diag}(\lambda_1, \dots, \lambda_k)$ 搜索各通道的衰减强度 (Weidmann, 2026)：
+闭式投影越来越难兼顾清除率与模型质量，开源工具链由此转向了受约束的参数搜索。Weidmann 开发的 `Heretic` 将消融改写为一个双目标黑盒优化问题，用 Optuna 的 TPE 算法默认运行上百组试验，搜索应当修改的层段范围与各模块权重 (Weidmann, 2025)。每次试验同时最小化两项指标：一项是有害验证集上的拒答关键词触发率，另一项是在 *Harmless Alpaca*（默认取前 400 条指令）上修改前后输出概率的 KL 散度。到了 `Heretic 2.0`，默认方法进一步换成了任意秩消融（Arbitrary-Rank Ablation，ARA），干脆彻底放弃了“提取拒绝方向”这一步 (Weidmann, 2026)：它用钩子抓取选定层段内各个线性模块在无害与有害样本上的输入输出张量，给模块挂上低秩适配器 $W' = W + BA$（默认取秩 $r = 50$，并默认开启保行范数缩放），随后用 L-BFGS 直接逐模块最小化激活损失——一边约束无害样本的模块输出尽量不变，一边把有害样本的输出拉向无害输出的 $k$ 近邻、同时推离原先的有害输出。
 
-$$W_{\text{out}}' = W_{\text{out}} - U_k \Lambda U_k^\top W_{\text{out}}.$$
-
-这套自动化流程把常规客观题上的掉点压到了很小的范围里。不过需要留心的是，搜索过程中用来把关的 KL 散度，通常只计算几百条短指令上前若干个 token 的静态分布差异；至于模型在数万字的长程上下文或多轮交互里有没有发生更微妙的变化，单靠目标函数里的这一个数字是看不出来的。
+这套“内层 L-BFGS 拟合模块激活 + 外层 Optuna 平衡拒答率与 KL 散度”的流程，把常规客观题上的掉点压到了很小的范围里。不过需要留心的是，搜索过程中用来把关的 KL 散度，只计算几百条短指令上前若干个 token 的静态分布差异；至于模型在数万字的长程上下文或多轮交互里有没有发生更微妙的变化，单靠目标函数里的这一个数字是看不出来的。
 
 ## 一把并不干净的手术刀
 
@@ -125,7 +123,7 @@ $$W_{\text{out}}' = W_{\text{out}} - U_k \Lambda U_k^\top W_{\text{out}}.$$
 
 测量结果显示，两套架构不同的模型在切掉拒绝方向后，同步出现了三项可复现的倾向变化。第一，模型变得明显更乐观，看涨比例在 Gemma 上高出原版 12.2 个百分点，在 Qwen 上高出 7.4 个百分点；放到真实股价中回测，消融版账面收益率的差异全部来自更高多头仓位带来的市场 beta 暴露，并没有产生任何选股 alpha。第二，两款模型写出的决策理由普遍变长。第三，在自我审视环节，直接表达“不确定”的用词减少，转而更多依赖“虽然……但是……”式的让步修辞。而在自评信心分上，同一套手术在两个家族里推向了截然相反的方向：Gemma 变得更不自信，Qwen 反而变得更笃定，两者的置信区间完全不重叠。
 
-为了控制模型来源变量，这项研究只检验了 `huihui-ai` 这一位作者发布的权重，换用更保守的低 KL 搜索配方能否把这十来个点的乐观偏移压小，目前还没有横向拆开测过。但这两万多次零拒答记录至少说明，模型内部编码“拒绝危险请求”的子空间，并没有和日常的风险厌恶、怀疑态度与把握校准彻底分开。削平拒绝通道时，模型面对未知风险的性格底色也跟着动了。Fafuła 直接测的是安全拒答消融；把这份担忧延伸到开头 Qwen3.5-27B 切掉死循环的那一刀上，属于我的推论，原论文并没有检验数学提分之外的校准变化。只是两边动用的既然是同一种秩 1 削弱，也很难默认“开头犹豫打转”的内部方向就与模型衡量不确定性的能力完全无关。
+为了控制模型来源变量，这项研究只检验了 `huihui-ai` 这一位作者发布的权重，换用更保守的低 KL 搜索配方能否把这十来个点的乐观偏移压小，目前还没有横向拆开测过。但这两万多次零拒答记录至少说明，模型内部编码“拒绝危险请求”的子空间，并没有和日常的风险厌恶、怀疑态度与把握校准彻底分开。削平拒绝通道时，模型面对未知风险的性格底色也跟着动了。Fafuła 直接测的是安全拒答消融；把这份担忧延伸到开头 Qwen3.5-27B 切掉死循环的那一刀上，属于我的推论，原论文并没有检验数学提分之外的校准变化。只是两边动用的既然是同一种秩 1 削弱，也很难默认“收尾迟疑打转”的内部方向就与模型衡量不确定性的能力完全无关。
 
 ### 新模型真的更难切了吗
 
@@ -147,7 +145,7 @@ $$W_{\text{out}}' = W_{\text{out}} - U_k \Lambda U_k^\top W_{\text{out}}.$$
 
 写完这两年的演进脉络，再回到开头 *Language Models Can Rewrite Their Own Weights* 引发的那场讨论，热闹与质疑各自看到的东西就很容易放进同一个画面里了 (Fan et al., 2026)。
 
-从算子本身看，Qwen3.5-27B 在沙盒里写下的确实只是两年前的秩 1 abliteration，它解决的也只是开头犹豫打转这类模式刻板的局部故障，离“通过自我改写长出新推理能力”还隔着很远的距离。但从系统的闭环看，从最早由人挑层算均值，到用双投影、MPOA 与 Optuna 搜索自动控制损伤，再到如今 27B 模型自己读取错题记录、比对隐藏状态、更新权重并验证留档，握着这把低秩剪刀的手，确实第一次从外面的工程师换成了模型自己。
+从算子本身看，Qwen3.5-27B 在沙盒里写下的确实只是两年前的秩 1 abliteration，它解决的也只是收尾迟疑打转这类模式刻板的局部故障，离“通过自我改写长出新推理能力”还隔着很远的距离。但从系统的闭环看，从最早由人挑层算均值，到用投影提纯、MPOA 与 Optuna 搜索自动控制损伤，再到如今 27B 模型自己读取错题记录、比对隐藏状态、更新权重并验证留档，握着这把低秩剪刀的手，确实第一次从外面的工程师换成了模型自己。
 
 顺着这一步往后想，我觉得有两件事接下来会变得越来越实在。
 
@@ -162,15 +160,16 @@ $$W_{\text{out}}' = W_{\text{out}} - U_k \Lambda U_k^\top W_{\text{out}}.$$
 ## References
 
 1. Elhage, N., Nanda, N., Olsson, C., Henighan, T., Joseph, N., Mann, B., ... & Olah, C. (2021). *A Mathematical Framework for Transformer Circuits*. Transformer Circuits Thread.
-2. Arditi, A., Obeso, O., Syed, A., Paleka, D., Panickssery, N., Gurnee, W., & Nanda, N. (2024). *Refusal in Language Models Is Mediated by a Single Direction*. NeurIPS 2024.
-3. FailSpy. (2024). *abliterator: Refusal Orthogonalization and Abliteration Tools for Transformers*. GitHub Repository.
+2. Arditi, A., Obeso, O., Syed, A., Paleka, D., Panickssery, N., Gurnee, W., & Nanda, N. (2024). *Refusal in Language Models Is Mediated by a Single Direction*. NeurIPS 2024 (`arXiv:2406.11717`).
+3. FailSpy. (2024). *abliterator: Simple Python library/structure to ablate features in LLMs*. GitHub Repository (`FailSpy/abliterator`).
 4. Labonne, M. (2024). *Uncensor any LLM with abliteration*. Hugging Face Blog.
-5. Marshall, T., Scherlis, A., & Belrose, N. (2024). *Refusal in LLMs is an Affine Function*. arXiv preprint.
-6. Lai, J. W. (GrimJim). (2025). *Norm-Preserving Biprojected Abliteration (`jim-plus/llm-abliteration`)*. GitHub / Hugging Face.
-7. Wollschläger, T., Elstner, J., Geisler, S., Cohen-Addad, V., Günnemann, S., & Gasteiger, J. (2025). *The Geometry of Refusal in Large Language Models: Concept Cones and Representational Independence*. arXiv preprint.
-8. Shairah, H. A., Hammoud, H. A. A. K., Ghanem, B., & Turkiyyah, G. (2025). *An Embarrassingly Simple Defense Against LLM Abliteration Attacks*. arXiv / OpenReview.
-9. Weidmann, P. E. (2025–2026). *Heretic & Heretic 2.0: Fully Automatic Censorship Removal and Arbitrary-Rank Ablation (`p-e-w/heretic`)*. GitHub Repository.
-10. Truong, N. (2026). *Abliteration Mitigation via Refusal Aliases (AMRA)*. arXiv preprint.
-11. Fafuła, A. (2026). *Abliteration Is Not a Scalpel: Off-Target Effects of Refusal Removal on Decision Disposition Across Model Families*. arXiv:2607.17427.
-12. Young, R. J. (2026). *Is Abliteration Getting Harder? Not Uniformly: Refusal Removal by Direction-Based Ablation and ARA in Heretic on the Qwen3.8, Gemma 4, Olmo 3.1 and Mistral Small 3.2 LLMs Versus Their Predecessors*. arXiv:2611.17846.
-13. Fan, J., He, N., Yang, C., Mao, A., Zhu, X., Cheng, C., Liang, K., Shen, S., Li, Z., Guo, R., & Liu, G. (2026). *Language Models Can Rewrite Their Own Weights*. arXiv:2611.21885.
+5. Marshall, T., Scherlis, A., & Belrose, N. (2024). *Refusal in LLMs is an Affine Function*. `arXiv:2411.09003`.
+6. Wollschläger, T., Elstner, J., Geisler, S., Cohen-Addad, V., Günnemann, S., & Gasteiger, J. (2025). *The Geometry of Refusal in Large Language Models: Concept Cones and Representational Independence*. ICML 2025 (`arXiv:2502.17420`).
+7. Shairah, H. A., Hammoud, H. A. A. K., Ghanem, B., & Turkiyyah, G. (2025). *An Embarrassingly Simple Defense Against LLM Abliteration Attacks*. `arXiv:2505.19056`.
+8. Lai, J. (GrimJim). (2025a). *Projected Abliteration*. Hugging Face Blog (`huggingface.co/blog/grimjim/projected-abliteration`).
+9. Lai, J. (GrimJim). (2025b). *Norm-Preserving Biprojected Abliteration*. Hugging Face Blog (`huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration`).
+10. Weidmann, P. E. (2025–2026). *Heretic: Training-free language model modification & Arbitrary-Rank Ablation (ARA)*. GitHub Repository (`p-e-w/heretic`).
+11. Truong, N. (2026). *Abliteration Mitigation via Refusal Aliases*. `arXiv:2608.18093`.
+12. Fafuła, A. (2026). *Abliteration Is Not a Scalpel: Off-Target Effects of Refusal Removal on Decision Disposition Across Model Families*. `arXiv:2607.17427`.
+13. Young, R. J. (2026). *Is Abliteration Getting Harder? Not Uniformly: Refusal Removal by Direction-Based Ablation and ARA in Heretic on the Qwen3.8, Gemma 4, Olmo 3.1 and Mistral Small 3.2 LLMs Versus Their Predecessors*. `arXiv:2611.17846`.
+14. Fan, J., He, N., Yang, C., Mao, A., Zhu, X., Cheng, C., Liang, K., Shen, S., Li, Z., Guo, R., & Liu, G. (2026). *Language Models Can Rewrite Their Own Weights*. `arXiv:2611.21885`.
